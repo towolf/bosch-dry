@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+.pytest_cache
+__pycache__
+*.egg-info
+*.pyc
+tests
+bosch-dry
+bosch-dry-daemon
+bosch-dry.service
+docker-compose.yml

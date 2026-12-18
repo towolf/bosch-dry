@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bosch-dry"
+version = "0.1.0"
+description = "Standalone local CLI and HTTP/JSON daemon for Bosch Dry 4000i/6000i/8000i dehumidifiers via Bosch HomeCom (Bacon) cloud"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "homecom_alt>=1.11.0",
+    "prometheus-client>=0.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+bosch-dry = "bosch_dry.cli:main"
+bosch-dry-daemon = "bosch_dry.daemon:main"
+
+[tool.setuptools.packages.find]
+include = ["bosch_dry*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

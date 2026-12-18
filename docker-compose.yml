@@ -1,0 +1,11 @@
+services:
+  bosch-dry:
+    image: ghcr.io/towolf/bosch-dry:latest
+    container_name: bosch-dry
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ~/.config/bosch-dry:/data
+    environment:
+      - TZ=Europe/Berlin
