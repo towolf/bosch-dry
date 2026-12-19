@@ -197,6 +197,31 @@ def print_status(state: dict[str, Any]) -> None:
             timer_str = f"{hours}h remaining (ends {_fmt_local_time(ends)})"
         print(f"  Laundry:      {timer_str}")
 
+    surplus = state.get("surplus")
+    if isinstance(surplus, dict) and surplus.get("configured"):
+        s_enabled = surplus.get("enabled")
+        s_strategy = surplus.get("strategy", "power")
+        s_badge = (
+            GREEN(f"enabled ({s_strategy})")
+            if s_enabled
+            else YELLOW(f"paused ({s_strategy})")
+        )
+        s_parts: list[str] = []
+        if s_enabled:
+            active = surplus.get("active")
+            s_parts.append(BOLD_GREEN("YES") if active else DIM("no"))
+            watts = surplus.get("surplus_watts")
+            if isinstance(watts, (int, float)):
+                s_parts.append(DIM(f"{watts:+.0f} W"))
+            if surplus.get("reason"):
+                s_parts.append(DIM(str(surplus["reason"])))
+            if surplus.get("last_action"):
+                s_parts.append(DIM(str(surplus["last_action"])))
+            if surplus.get("last_error"):
+                s_parts.append(RED(str(surplus["last_error"])))
+        detail = f"  {' · '.join(s_parts)}" if s_parts else ""
+        print(f"  PV surplus:   {s_badge}{detail}")
+
     meta_parts: list[str] = []
     if state.get("firmware_version"):
         fw = f"fw {state['firmware_version']}"

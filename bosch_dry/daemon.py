@@ -165,10 +165,23 @@ def create_app(
             return _error_response(400, str(err))
         return web.json_response(result)
 
+    def _device_payload(request: web.Request, record: Any) -> dict[str, Any]:
+        payload = record.to_dict()
+        sc = request.app[_SURPLUS_KEY]
+        if sc.configured:
+            mgr = request.app[_MANAGER_KEY]
+            try:
+                target_serial = mgr.resolve_serial(sc.config.serial)
+            except DeviceNotFoundError:
+                target_serial = None
+            if target_serial == record.serial:
+                payload["surplus"] = sc.status()
+        return payload
+
     async def handle_devices(request: web.Request) -> web.Response:
         mgr = request.app[_MANAGER_KEY]
         return web.json_response(
-            {"devices": [r.to_dict() for r in mgr.list_records()]}
+            {"devices": [_device_payload(request, r) for r in mgr.list_records()]}
         )
 
     async def handle_status(request: web.Request) -> web.Response:
@@ -177,7 +190,7 @@ def create_app(
             record = mgr.get_record(_extract_serial(request))
         except DeviceNotFoundError as err:
             return _error_response(404, str(err))
-        return web.json_response(record.to_dict())
+        return web.json_response(_device_payload(request, record))
 
     async def handle_raw(request: web.Request) -> web.Response:
         mgr = request.app[_MANAGER_KEY]

@@ -298,11 +298,25 @@ async def test_daemon_surplus_http_metrics_and_cli(capsys: pytest.CaptureFixture
                 assert mgr.record.is_on is True
                 assert mgr.record.to_dict()["target_humidity"] == 45
 
-                # Health and Prometheus metrics reflect surplus status
+                # Health, /status, CLI default status, and Prometheus metrics reflect surplus status
                 async with http.get(f"{base}/health") as r:
                     health = await r.json()
                     assert health["surplus_enabled"] is True
                     assert health["surplus_active"] is True
+
+                async with http.get(f"{base}/status") as r:
+                    dev_status = await r.json()
+                    assert dev_status["surplus"]["enabled"] is True
+                    assert dev_status["surplus"]["active"] is True
+                    assert dev_status["surplus"]["surplus_watts"] == 2100.0
+
+                args = cli_parser.parse_args(["--daemon-url", base])
+                rc = await _run_command(args)
+                assert rc == 0
+                pretty_status = capsys.readouterr().out
+                assert "PV surplus:" in pretty_status
+                assert "enabled (power)" in pretty_status
+                assert "+2100 W" in pretty_status
 
                 async with http.get(f"{base}/metrics") as r:
                     text = await r.text()
