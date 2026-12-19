@@ -19,6 +19,7 @@ from prometheus_client import CollectorRegistry
 from .auth import ConfigStore
 from .client import BoschDryError, BoschDryManager, DeviceNotFoundError
 from .metrics import create_registry, render_metrics
+from .surplus import SURPLUS_STRATEGIES, SurplusConfig, SurplusController
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ DEFAULT_PORT = int(os.environ.get("BOSCH_DRY_PORT", "8765"))
 
 _MANAGER_KEY: web.AppKey[BoschDryManager] = web.AppKey("manager", BoschDryManager)
 _REGISTRY_KEY: web.AppKey[CollectorRegistry] = web.AppKey("metrics_registry", CollectorRegistry)
+_SURPLUS_KEY: web.AppKey[SurplusController] = web.AppKey("surplus", SurplusController)
 
 
 def _error_response(status: int, message: str) -> web.Response:
@@ -67,18 +69,101 @@ def _parse_bool(value: Any, field: str) -> bool:
     raise ValueError(f"Field {field!r} must be a boolean")
 
 
-def create_app(manager: BoschDryManager) -> web.Application:
+def create_app(
+    manager: BoschDryManager,
+    *,
+    surplus: SurplusController | None = None,
+) -> web.Application:
     """Create the aiohttp web Application backed by ``manager``."""
     app = web.Application()
+    surplus_ctrl = surplus if surplus is not None else SurplusController(manager)
     app[_MANAGER_KEY] = manager
-    app[_REGISTRY_KEY] = create_registry(manager)
+    app[_SURPLUS_KEY] = surplus_ctrl
+    app[_REGISTRY_KEY] = create_registry(manager, surplus=surplus_ctrl)
 
     async def handle_health(request: web.Request) -> web.Response:
-        return web.json_response(request.app[_MANAGER_KEY].health_info())
+        info = dict(request.app[_MANAGER_KEY].health_info())
+        sc = request.app[_SURPLUS_KEY]
+        if sc.configured:
+            st = sc.status()
+            info["surplus_enabled"] = st["enabled"]
+            info["surplus_active"] = st["active"]
+        return web.json_response(info)
 
     async def handle_metrics(request: web.Request) -> web.Response:
         body, content_type = render_metrics(request.app[_REGISTRY_KEY])
         return web.Response(body=body, headers={"Content-Type": content_type})
+
+    async def handle_surplus_get(request: web.Request) -> web.Response:
+        return web.json_response(request.app[_SURPLUS_KEY].status())
+
+    async def handle_surplus_post(request: web.Request) -> web.Response:
+        sc = request.app[_SURPLUS_KEY]
+        body = await _read_json(request)
+        if not body:
+            return _error_response(400, "Empty surplus configuration payload")
+
+        clear_fields: set[str] = set()
+        kwargs: dict[str, Any] = {}
+        try:
+            if "enabled" in body:
+                kwargs["enabled"] = _parse_bool(body["enabled"], "enabled")
+            if "url" in body:
+                if body["url"] is None:
+                    clear_fields.add("url")
+                elif isinstance(body["url"], str):
+                    kwargs["url"] = body["url"]
+                else:
+                    raise ValueError("Field 'url' must be a string or null")
+            if "strategy" in body:
+                if not isinstance(body["strategy"], str):
+                    raise ValueError("Field 'strategy' must be a string")
+                kwargs["strategy"] = body["strategy"].strip().lower()
+            if "poll_interval" in body:
+                raw_intv = body["poll_interval"]
+                if raw_intv is None or isinstance(raw_intv, bool):
+                    raise ValueError("Field 'poll_interval' must be a positive number")
+                kwargs["poll_interval"] = float(raw_intv)
+            if "serial" in body:
+                if body["serial"] is None:
+                    clear_fields.add("serial")
+                elif isinstance(body["serial"], str):
+                    kwargs["serial"] = body["serial"]
+                else:
+                    raise ValueError("Field 'serial' must be a string or null")
+
+            for body_key, param in (
+                ("on_mode", "on_mode"),
+                ("mode", "on_mode"),
+                ("off_mode", "off_mode"),
+            ):
+                if body_key in body:
+                    val = body[body_key]
+                    if val is None or val == "":
+                        clear_fields.add(param)
+                    elif isinstance(val, str):
+                        kwargs[param] = val
+                    else:
+                        raise ValueError(f"Field {body_key!r} must be a string or null")
+
+            for body_key, param in (
+                ("on_humidity", "on_humidity"),
+                ("humidity", "on_humidity"),
+                ("off_humidity", "off_humidity"),
+            ):
+                if body_key in body:
+                    val = body[body_key]
+                    if val is None:
+                        clear_fields.add(param)
+                    elif isinstance(val, bool):
+                        raise ValueError(f"Field {body_key!r} must be an integer or null")
+                    else:
+                        kwargs[param] = int(val)
+
+            result = await sc.configure(**kwargs, clear_fields=clear_fields)
+        except (TypeError, ValueError) as err:
+            return _error_response(400, str(err))
+        return web.json_response(result)
 
     async def handle_devices(request: web.Request) -> web.Response:
         mgr = request.app[_MANAGER_KEY]
@@ -342,6 +427,8 @@ def create_app(manager: BoschDryManager) -> web.Application:
 
     app.router.add_get("/health", handle_health)
     app.router.add_get("/metrics", handle_metrics)
+    app.router.add_get("/surplus", handle_surplus_get)
+    app.router.add_post("/surplus", handle_surplus_post)
     app.router.add_get("/devices", handle_devices)
     app.router.add_get("/status", handle_status)
     app.router.add_get("/raw", handle_raw)
@@ -376,23 +463,35 @@ async def run_daemon(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     config_path: str | None = None,
+    surplus_config: SurplusConfig | None = None,
 ) -> None:
     """Start BoschDryManager and serve the local HTTP/JSON API until SIGINT/SIGTERM."""
     store = ConfigStore(config_path)
     manager = BoschDryManager(store=store, background_tasks=True)
     await manager.start()
 
-    app = create_app(manager)
+    surplus = SurplusController(
+        manager,
+        surplus_config if surplus_config is not None else SurplusConfig.from_env(),
+    )
+    await surplus.start()
+
+    app = create_app(manager, surplus=surplus)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host=host, port=port)
     await site.start()
 
     _LOGGER.info(
-        "bosch-dry daemon listening on http://%s:%d (%d device(s))",
+        "bosch-dry daemon listening on http://%s:%d (%d device(s)%s)",
         host,
         port,
         len(manager.list_records()),
+        (
+            f", PV surplus mode={surplus.config.strategy} -> {surplus.config.url}"
+            if surplus.enabled
+            else ""
+        ),
     )
 
     stop_event = asyncio.Event()
@@ -405,8 +504,95 @@ async def run_daemon(
         await stop_event.wait()
     finally:
         _LOGGER.info("Shutting down bosch-dry daemon...")
+        await surplus.stop()
         await runner.cleanup()
         await manager.stop()
+
+
+def add_surplus_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register Fronius /surplus automation CLI flags on a daemon parser."""
+    grp = parser.add_argument_group("PV surplus automation (Fronius /surplus)")
+    grp.add_argument(
+        "--surplus-url",
+        default=None,
+        help="Fronius exporter /surplus URL (env: BOSCH_DRY_SURPLUS_URL)",
+    )
+    grp.add_argument(
+        "--surplus-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable PV surplus automation on startup (default: enabled when --surplus-url is set; env: BOSCH_DRY_SURPLUS_ENABLED)",
+    )
+    grp.add_argument(
+        "--surplus-strategy",
+        choices=SURPLUS_STRATEGIES,
+        default=None,
+        help="Control strategy: 'power' (on/off) or 'humidity' (setpoint boost) (default: power; env: BOSCH_DRY_SURPLUS_STRATEGY)",
+    )
+    grp.add_argument(
+        "--surplus-interval",
+        type=float,
+        default=None,
+        help="Polling interval in seconds for /surplus (default: 30; env: BOSCH_DRY_SURPLUS_INTERVAL)",
+    )
+    grp.add_argument(
+        "--surplus-mode",
+        choices=("auto", "laundry", "night"),
+        default=None,
+        help="Optional operating mode to apply during PV surplus (env: BOSCH_DRY_SURPLUS_MODE)",
+    )
+    grp.add_argument(
+        "--surplus-humidity",
+        type=int,
+        default=None,
+        help="Target humidity %% during PV surplus (default: 40 for 'humidity' strategy; env: BOSCH_DRY_SURPLUS_HUMIDITY)",
+    )
+    grp.add_argument(
+        "--surplus-off-humidity",
+        type=int,
+        default=None,
+        help="Baseline humidity %% to restore after surplus in 'humidity' strategy (default: pre-surplus setpoint; env: BOSCH_DRY_SURPLUS_OFF_HUMIDITY)",
+    )
+    grp.add_argument(
+        "--surplus-off-mode",
+        choices=("auto", "laundry", "night"),
+        default=None,
+        help="Baseline mode to restore after surplus in 'humidity' strategy (env: BOSCH_DRY_SURPLUS_OFF_MODE)",
+    )
+    grp.add_argument(
+        "--surplus-serial",
+        default=None,
+        help="Target device serial or name for surplus control (default: default dehumidifier; env: BOSCH_DRY_SURPLUS_SERIAL)",
+    )
+
+
+def surplus_config_from_args(args: argparse.Namespace) -> SurplusConfig:
+    """Build a validated SurplusConfig merging env defaults with CLI overrides."""
+    cfg = SurplusConfig.from_env()
+    if getattr(args, "surplus_url", None) is not None:
+        cfg.url = args.surplus_url.strip() or None
+        if getattr(args, "surplus_enabled", None) is None and not os.environ.get(
+            "BOSCH_DRY_SURPLUS_ENABLED"
+        ):
+            cfg.enabled = bool(cfg.url)
+    if getattr(args, "surplus_enabled", None) is not None:
+        cfg.enabled = bool(args.surplus_enabled)
+    if getattr(args, "surplus_strategy", None) is not None:
+        cfg.strategy = args.surplus_strategy
+    if getattr(args, "surplus_interval", None) is not None:
+        cfg.poll_interval = float(args.surplus_interval)
+    if getattr(args, "surplus_mode", None) is not None:
+        cfg.on_mode = args.surplus_mode
+    if getattr(args, "surplus_humidity", None) is not None:
+        cfg.on_humidity = int(args.surplus_humidity)
+    if getattr(args, "surplus_off_humidity", None) is not None:
+        cfg.off_humidity = int(args.surplus_off_humidity)
+    if getattr(args, "surplus_off_mode", None) is not None:
+        cfg.off_mode = args.surplus_off_mode
+    if getattr(args, "surplus_serial", None) is not None:
+        cfg.serial = args.surplus_serial.strip() or None
+    cfg.validate()
+    return cfg
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -418,6 +604,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
     parser.add_argument("--config", default=None, help="Path to config.json (default: ~/.config/bosch-dry/config.json)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    add_surplus_arguments(parser)
     return parser
 
 
@@ -428,8 +615,16 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     try:
-        asyncio.run(run_daemon(host=args.host, port=args.port, config_path=args.config))
-    except BoschDryError as err:
+        surplus_cfg = surplus_config_from_args(args)
+        asyncio.run(
+            run_daemon(
+                host=args.host,
+                port=args.port,
+                config_path=args.config,
+                surplus_config=surplus_cfg,
+            )
+        )
+    except (BoschDryError, ValueError) as err:
         print(f"Error: {err}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

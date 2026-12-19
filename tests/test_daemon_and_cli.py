@@ -57,6 +57,10 @@ class FakeBoschDryManager:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self.mqtt_connected = True
 
+    @property
+    def is_connected(self) -> bool:
+        return self.mqtt_connected
+
     def health_info(self) -> dict[str, Any]:
         return {
             "ok": self.mqtt_connected,

@@ -23,8 +23,15 @@ from homecom_alt.const import BACON_DEFAULT_REGION, BACON_KNOWN_REGIONS
 
 from .auth import ConfigStore, exchange_auth_code, login_url_for_brand
 from .client import BoschDryError, BoschDryManager, DeviceNotFoundError
-from .daemon import DEFAULT_HOST, DEFAULT_PORT, run_daemon
+from .daemon import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    add_surplus_arguments,
+    run_daemon,
+    surplus_config_from_args,
+)
 from .state import DH_LAUNDRY_MAX_HOURS, DH_OFF_TIMER_MAX_MINUTES, device_type_label
+from .surplus import SURPLUS_STRATEGIES
 
 DEFAULT_DAEMON_URL = os.environ.get(
     "BOSCH_DRY_URL", f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
@@ -226,6 +233,67 @@ def print_devices(devices: list[dict[str, Any]]) -> None:
         print(f"  • {name}  [{label}]  [{online}]  {serial}")
 
 
+def print_surplus(st: dict[str, Any]) -> None:
+    """Pretty-print PV surplus automation status."""
+    enabled = st.get("enabled")
+    configured = st.get("configured")
+    badge = (
+        BOLD_GREEN("enabled")
+        if enabled
+        else YELLOW("paused")
+        if configured
+        else DIM("not configured")
+    )
+    print(f"{BOLD('PV Surplus Automation')}  [{badge}]")
+    print(DIM("─" * 58))
+    print(f"  URL:          {st.get('url') or DIM('—')}")
+    strategy = st.get("strategy", "power")
+    strat_details: list[str] = [strategy]
+    if st.get("on_mode"):
+        strat_details.append(f"mode={st['on_mode']}")
+    if st.get("on_humidity") is not None:
+        strat_details.append(f"on={st['on_humidity']}%")
+    if st.get("off_humidity") is not None:
+        strat_details.append(f"off={st['off_humidity']}%")
+    elif st.get("saved_humidity") is not None:
+        strat_details.append(f"baseline={st['saved_humidity']}%")
+    print(f"  Strategy:     {BOLD(strat_details[0])}  {DIM(' '.join(strat_details[1:]))}".rstrip())
+    print(f"  Interval:     {st.get('poll_interval')}s")
+
+    active = st.get("active")
+    surplus_str = BOLD_GREEN("YES") if active else DIM("no")
+    watts = st.get("surplus_watts")
+    reason = st.get("reason")
+    extra: list[str] = []
+    if isinstance(watts, (int, float)):
+        extra.append(f"{watts:.0f} W")
+    if isinstance(st.get("battery_soc_percent"), (int, float)):
+        extra.append(f"SoC {st['battery_soc_percent']:.0f}%")
+    if reason:
+        extra.append(str(reason))
+    extra_s = f"  {DIM(' · '.join(extra))}" if extra else ""
+    print(f"  PV Surplus:   {surplus_str}{extra_s}")
+
+    applied = st.get("applied_surplus")
+    applied_str = (
+        CYAN("surplus active")
+        if applied is True
+        else DIM("surplus inactive")
+        if applied is False
+        else DIM("pending")
+    )
+    last_action = st.get("last_action")
+    action_s = f"  ({last_action})" if last_action else ""
+    print(f"  Applied:      {applied_str}{DIM(action_s)}")
+
+    if st.get("last_poll_at"):
+        code = st.get("last_status_code")
+        code_s = f"HTTP {code}" if code else "error"
+        print(f"  Last poll:    {_fmt_local_time(st['last_poll_at'])}  {DIM(f'({code_s})')}")
+    if st.get("last_error"):
+        print(f"  Last error:   {RED(st['last_error'])}")
+
+
 class DaemonUnavailable(Exception):
     """Raised when the local HTTP daemon is not reachable."""
 
@@ -376,11 +444,49 @@ async def _run_command(args: argparse.Namespace) -> int:
         return await _cmd_login(args)
 
     if args.command == "daemon":
+        surplus_cfg = surplus_config_from_args(args)
         await run_daemon(
             host=args.host,
             port=args.port,
             config_path=args.config,
+            surplus_config=surplus_cfg,
         )
+        return 0
+
+    if args.command == "surplus":
+        action = getattr(args, "surplus_action", "status") or "status"
+        try:
+            if action == "status":
+                data = await _daemon_request(args.daemon_url, "GET", "/surplus")
+            else:
+                body: dict[str, Any] = {"enabled": action == "on"}
+                if getattr(args, "url", None) is not None:
+                    body["url"] = args.url
+                if getattr(args, "strategy", None) is not None:
+                    body["strategy"] = args.strategy
+                if getattr(args, "mode", None) is not None:
+                    body["on_mode"] = args.mode
+                if getattr(args, "humidity", None) is not None:
+                    body["on_humidity"] = args.humidity
+                if getattr(args, "off_humidity", None) is not None:
+                    body["off_humidity"] = args.off_humidity
+                if getattr(args, "off_mode", None) is not None:
+                    body["off_mode"] = args.off_mode
+                if getattr(args, "interval", None) is not None:
+                    body["poll_interval"] = args.interval
+                if args.serial:
+                    body["serial"] = args.serial
+                data = await _daemon_request(
+                    args.daemon_url, "POST", "/surplus", json_body=body
+                )
+        except DaemonUnavailable as err:
+            raise BoschDryError(
+                f"PV surplus mode requires a running bosch-dry daemon at {args.daemon_url}: {err}"
+            ) from err
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print_surplus(data)
         return 0
 
     use_daemon = not args.direct
@@ -742,9 +848,60 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("watch", parents=[sub_common], help="Stream live shadow and sensor updates")
 
+    p_surplus = sub.add_parser(
+        "surplus",
+        parents=[sub_common],
+        help="Inspect or control Fronius PV surplus automation on the daemon",
+    )
+    p_surplus.add_argument(
+        "surplus_action",
+        nargs="?",
+        choices=("status", "on", "off"),
+        default="status",
+        help="Action: status (default), on, or off",
+    )
+    p_surplus.add_argument("--url", default=None, help="Set Fronius /surplus URL")
+    p_surplus.add_argument(
+        "--strategy",
+        choices=SURPLUS_STRATEGIES,
+        default=None,
+        help="Control strategy: 'power' (on/off) or 'humidity' (setpoint boost)",
+    )
+    p_surplus.add_argument(
+        "--mode",
+        choices=("auto", "laundry", "night"),
+        default=None,
+        help="Optional operating mode during PV surplus",
+    )
+    p_surplus.add_argument(
+        "--humidity",
+        type=int,
+        default=None,
+        help="Target humidity %% during PV surplus",
+    )
+    p_surplus.add_argument(
+        "--off-humidity",
+        type=int,
+        default=None,
+        help="Baseline humidity %% to restore after surplus ('humidity' strategy)",
+    )
+    p_surplus.add_argument(
+        "--off-mode",
+        choices=("auto", "laundry", "night"),
+        default=None,
+        help="Baseline mode to restore after surplus ('humidity' strategy)",
+    )
+    p_surplus.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        help="Polling interval in seconds",
+    )
+
     p_daemon = sub.add_parser("daemon", parents=[sub_common], help="Run the local HTTP/JSON + SSE daemon")
     p_daemon.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
     p_daemon.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
+    add_surplus_arguments(p_daemon)
 
     return parser
 

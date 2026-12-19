@@ -11,6 +11,7 @@ from prometheus_client.core import GaugeMetricFamily
 
 if TYPE_CHECKING:
     from .client import BoschDryManager
+    from .surplus import SurplusController
 
 _SIGNAL_QUALITY_SCORES: dict[str, float] = {
     "poor": 1.0,
@@ -44,8 +45,13 @@ def _remaining_seconds(ends_iso: Any, now: float) -> float:
 class BoschDryCollector:
     """On-demand Prometheus collector reading live state directly from BoschDryManager."""
 
-    def __init__(self, manager: BoschDryManager) -> None:
+    def __init__(
+        self,
+        manager: BoschDryManager,
+        surplus: SurplusController | None = None,
+    ) -> None:
         self._manager = manager
+        self._surplus = surplus
 
     def collect(self) -> Iterator[GaugeMetricFamily]:
         now = time.time()
@@ -93,6 +99,49 @@ class BoschDryCollector:
             hb_status = health.get("last_heartbeat_status")
             g_hb_status.add_metric([], float(hb_status if hb_status is not None else 0))
             yield g_hb_status
+
+        # --- PV surplus automation health ---
+        if self._surplus is not None and self._surplus.configured:
+            sst = self._surplus.status()
+            g_s_en = GaugeMetricFamily(
+                "bosch_dry_surplus_enabled",
+                "Whether PV surplus automation mode is enabled (1=enabled, 0=disabled)",
+            )
+            g_s_en.add_metric([], 1.0 if sst.get("enabled") else 0.0)
+            yield g_s_en
+
+            g_s_act = GaugeMetricFamily(
+                "bosch_dry_surplus_active",
+                "Whether Fronius /surplus currently reports available PV surplus (1=yes, 0=no)",
+            )
+            g_s_act.add_metric([], 1.0 if sst.get("active") else 0.0)
+            yield g_s_act
+
+            applied = sst.get("applied_surplus")
+            if isinstance(applied, bool):
+                g_s_app = GaugeMetricFamily(
+                    "bosch_dry_surplus_applied",
+                    "Last PV surplus state applied to the dehumidifier (1=surplus active, 0=surplus inactive)",
+                )
+                g_s_app.add_metric([], 1.0 if applied else 0.0)
+                yield g_s_app
+
+            poll_ts = _iso_to_epoch(sst.get("last_poll_at"))
+            if poll_ts is not None:
+                g_s_ts = GaugeMetricFamily(
+                    "bosch_dry_surplus_last_poll_timestamp_seconds",
+                    "Unix timestamp of the last Fronius /surplus poll",
+                )
+                g_s_ts.add_metric([], poll_ts)
+                yield g_s_ts
+
+                g_s_code = GaugeMetricFamily(
+                    "bosch_dry_surplus_last_poll_status",
+                    "HTTP status code of the last Fronius /surplus poll (0 on transport error)",
+                )
+                code = sst.get("last_status_code")
+                g_s_code.add_metric([], float(code if code is not None else 0))
+                yield g_s_code
 
         # --- Per-device metrics ---
         labels = ["serial", "name"]
@@ -278,10 +327,14 @@ class BoschDryCollector:
                 yield family
 
 
-def create_registry(manager: BoschDryManager) -> CollectorRegistry:
+def create_registry(
+    manager: BoschDryManager,
+    *,
+    surplus: SurplusController | None = None,
+) -> CollectorRegistry:
     """Create an isolated Prometheus CollectorRegistry backed by ``manager``."""
     registry = CollectorRegistry()
-    registry.register(BoschDryCollector(manager))
+    registry.register(BoschDryCollector(manager, surplus=surplus))
     return registry
 
 

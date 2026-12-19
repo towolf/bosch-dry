@@ -65,7 +65,7 @@ systemctl --user enable --now bosch-dry.service
 When the daemon is running on `http://127.0.0.1:8765` (override via `BOSCH_DRY_URL` or `--daemon-url`), every CLI command talks to it instantly. If the daemon is stopped (or `--direct` is passed), the CLI falls back to a direct Bosch cloud connection.
 
 ```bash
-./bosch-dry status                  # Pretty terminal status
+./bosch-dry                         # Pretty terminal status (default)
 ./bosch-dry status --json           # Machine-readable JSON
 ./bosch-dry status --raw            # Redacted raw shadow/sensor/meta/info
 ./bosch-dry devices                 # List discovered Bacon devices
@@ -79,6 +79,10 @@ When the daemon is running on `http://127.0.0.1:8765` (override via `BOSCH_DRY_U
 ./bosch-dry display off             # Unit display LEDs: on | off
 ./bosch-dry off-timer 60            # Schedule power-off in minutes (0 cancels)
 ./bosch-dry laundry-timer 4         # Laundry timer: 1..12 hours, or 0 for constant drying
+
+./bosch-dry surplus                 # Show PV surplus automation status
+./bosch-dry surplus on              # Enable PV surplus automation on the daemon
+./bosch-dry surplus off             # Pause PV surplus automation
 
 ./bosch-dry watch                   # Stream live updates (SSE via daemon, or MQTT directly)
 ./bosch-dry watch --json            # NDJSON event stream
@@ -105,6 +109,8 @@ Default bind: `http://127.0.0.1:8765` (`BOSCH_DRY_HOST`, `BOSCH_DRY_PORT`).
 | `POST` | `/off-timer` | `{"minutes": 60}` | Schedule power-off (`0` cancels, `1..1440` min) |
 | `POST` | `/laundry-timer` | `{"hours": 4}` | Set laundry timer (`0` = constant, `1..12` = hours) |
 | `POST` | `/control` | `{"power": true, "mode": "auto", "humidity": 55, "display": false, "off_timer": 60}` | Apply multiple controls in one request |
+| `GET` | `/surplus` | — | Current PV surplus automation state and latest Fronius `/surplus` reading |
+| `POST` | `/surplus` | `{"enabled": true, "strategy": "power", "url": "http://arpi:9184/surplus"}` | Enable, pause, or reconfigure PV surplus automation at runtime |
 | `GET` | `/events` | `?serial=...` | Server-Sent Events (`text/event-stream`) live updates |
 
 All control endpoints also exist under `/devices/{serial}/...`.
@@ -118,6 +124,28 @@ curl -s -X POST http://127.0.0.1:8765/humidity -H 'Content-Type: application/jso
 curl -s -X POST http://127.0.0.1:8765/power -H 'Content-Type: application/json' -d '{"on": false}' | jq .
 curl -N http://127.0.0.1:8765/events
 ```
+
+## PV Surplus Automation (Fronius `/surplus`)
+
+The daemon can poll a [`fronius-exporter`](https://github.com/towolf/fronius-exporter) `GET /surplus` endpoint and automatically drive drying whenever PV surplus is available (reusing Fronius's hysteresis, spike delays, compressor hold timers, and backup-mode fail-safe):
+
+- **Strategies (`--surplus-strategy` / `BOSCH_DRY_SURPLUS_STRATEGY`):**
+  - `power` *(default)*: turns power ON during PV surplus (with optional `--surplus-mode` and `--surplus-humidity`) and turns power OFF when surplus ends, keeping the unit online in standby so room humidity & temperature metrics keep flowing.
+  - `humidity`: keeps the unit powered on, lowers target humidity to `--surplus-humidity` (default `40%`, plus optional `--surplus-mode`) during surplus, and restores `--surplus-off-humidity` (or the pre-surplus setpoint) when surplus ends.
+- **Manual-override friendly:** syncs on startup/enable and on every surplus state transition (`false <-> true`), without fighting manual `on`/`off`/setpoint changes in between.
+- **Fail-safe & tank-aware:** skips starting if the water tank is full, retries automatically if the unit is temporarily offline, and treats HTTP `503` (`stale: true`) or repeated fetch failures as no surplus.
+
+| CLI Flag | Env Var | Default | Description |
+|----------|---------|---------|-------------|
+| `--surplus-url` | `BOSCH_DRY_SURPLUS_URL` | *(disabled)* | Fronius exporter `/surplus` URL (e.g. `http://arpi:9184/surplus`) |
+| `--surplus-enabled` / `--no-surplus-enabled` | `BOSCH_DRY_SURPLUS_ENABLED` | `true` if URL set | Enable/pause surplus mode on startup |
+| `--surplus-strategy` | `BOSCH_DRY_SURPLUS_STRATEGY` | `power` | `power` (on/off) or `humidity` (setpoint boost) |
+| `--surplus-interval` | `BOSCH_DRY_SURPLUS_INTERVAL` | `30` | Poll interval in seconds |
+| `--surplus-mode` | `BOSCH_DRY_SURPLUS_MODE` | — | Optional mode during surplus (`auto`, `laundry`, `night`) |
+| `--surplus-humidity` | `BOSCH_DRY_SURPLUS_HUMIDITY` | `40` (`humidity`) | Optional target humidity % during surplus |
+| `--surplus-off-humidity` | `BOSCH_DRY_SURPLUS_OFF_HUMIDITY` | *(pre-surplus)* | Baseline target humidity % to restore (`humidity` strategy) |
+| `--surplus-off-mode` | `BOSCH_DRY_SURPLUS_OFF_MODE` | *(pre-surplus)* | Baseline mode to restore (`humidity` strategy) |
+| `--surplus-serial` | `BOSCH_DRY_SURPLUS_SERIAL` | *(default device)* | Target device serial or name |
 
 ### Prometheus scrape configuration
 

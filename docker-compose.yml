@@ -9,3 +9,10 @@ services:
       - ~/.config/bosch-dry:/data
     environment:
       - TZ=Europe/Berlin
+      # Optional: drive drying automatically from fronius-exporter's /surplus endpoint
+      # - BOSCH_DRY_SURPLUS_URL=http://fronius-exporter:9184/surplus
+      # - BOSCH_DRY_SURPLUS_STRATEGY=power        # power | humidity
+      # - BOSCH_DRY_SURPLUS_MODE=auto             # optional: auto | laundry | night
+      # - BOSCH_DRY_SURPLUS_HUMIDITY=40           # optional target RH % during surplus
+      # - BOSCH_DRY_SURPLUS_OFF_HUMIDITY=55       # optional baseline RH % (humidity strategy)
+      # - BOSCH_DRY_SURPLUS_INTERVAL=30
