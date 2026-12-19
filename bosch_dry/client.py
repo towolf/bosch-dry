@@ -34,6 +34,7 @@ from .state import (
     DH_OFF_TIMER_MAX_MINUTES,
     DeviceRecord,
     StateCache,
+    _parse_iso,
     is_dehumidifier,
 )
 
@@ -446,17 +447,24 @@ class BoschDryManager:
 
             # Seed push-only topics from live retained messages first, then fall
             # back to persisted disk cache for any topic not retained on connect.
+            cached_entry = cached_states.get(serial)
             if facade.info is not None:
                 record.update_info(facade.info)
             if facade.metadata is not None:
                 record.update_metadata(facade.metadata)
             if facade.sensor is not None:
-                record.update_sensor(facade.sensor)
+                cached_sensor_at = None
+                if (
+                    isinstance(cached_entry, dict)
+                    and cached_entry.get("sensor") == facade.sensor
+                ):
+                    cached_sensor_at = _parse_iso(cached_entry.get("last_sensor_at"))
+                record.update_sensor(facade.sensor, now=cached_sensor_at)
             else:
                 missing_live_sensor.append(serial)
 
-            if serial in cached_states:
-                record.seed_from_cache(cached_states[serial])
+            if cached_entry is not None:
+                record.seed_from_cache(cached_entry)
 
             # Read current state shadow.
             try:
@@ -508,12 +516,13 @@ class BoschDryManager:
         record = self._records.get(serial)
         if record is None:
             return
-        record.merge_shadow(state)
+        changed = record.merge_shadow(state)
         self._persist_title_if_changed(serial, record.persisted_title)
         evt = self._shadow_events.get(serial)
         if evt is not None:
             evt.set()
-        self._emit("shadow", serial=serial)
+        if changed:
+            self._emit("shadow", serial=serial)
 
     def _on_raw_message(self, serial: str | None, channel_path: str, payload: Any) -> None:
         if serial is None:
@@ -523,17 +532,35 @@ class BoschDryManager:
         if record is None or facade is None:
             return
         if channel_path == "topics/sensor":
-            record.update_sensor(facade.sensor)
-            self._save_state_cache()
-            self._emit("sensor", serial=serial)
+            if record.update_sensor(facade.sensor):
+                self._save_state_cache()
+                self._emit("sensor", serial=serial)
         elif channel_path == "topics/meta":
-            record.update_metadata(facade.metadata)
-            self._save_state_cache()
-            self._emit("meta", serial=serial)
+            if record.update_metadata(facade.metadata):
+                self._save_state_cache()
+                self._emit("meta", serial=serial)
         elif channel_path == "topics/info":
-            record.update_info(facade.info)
-            self._save_state_cache()
-            self._emit("info", serial=serial)
+            was_online = record.is_online
+            if record.update_info(facade.info):
+                self._save_state_cache()
+                self._emit("info", serial=serial)
+                if was_online is False and record.is_online is True and self._running:
+                    _LOGGER.info(
+                        "Device %s came back online; refreshing shadow and heartbeat",
+                        mask_serial(serial),
+                    )
+                    asyncio.create_task(
+                        self._refresh_on_online(serial),
+                        name=f"bosch-dry-online-{mask_serial(serial)}",
+                    )
+
+    async def _refresh_on_online(self, serial: str) -> None:
+        try:
+            await self.refresh(serial, heartbeat=True)
+        except Exception as err:
+            _LOGGER.debug(
+                "Post-online refresh failed for %s: %s", mask_serial(serial), err
+            )
 
     async def _heartbeat_loop(self) -> None:
         try:

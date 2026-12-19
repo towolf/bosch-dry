@@ -55,11 +55,12 @@ class FakeBoschDryManager:
             }
         )
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self.mqtt_connected = True
 
     def health_info(self) -> dict[str, Any]:
         return {
-            "ok": True,
-            "mqtt_connected": True,
+            "ok": self.mqtt_connected,
+            "mqtt_connected": self.mqtt_connected,
             "region": "euc1",
             "devices": 1,
             "dehumidifiers": 1,
@@ -284,6 +285,14 @@ async def test_cli_against_running_daemon(capsys: pytest.CaptureFixture[str]) ->
         base = str(server.make_url("")).rstrip("/")
         parser = build_parser()
 
+        # default command (no subcommand) runs status
+        args = parser.parse_args(["--json", "--daemon-url", base])
+        rc = await _run_command(args)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["serial"] == "86DM-580-999"
+        assert out["target_humidity"] == 55
+
         # status --json (both flag positions)
         args = parser.parse_args(["status", "--json", "--daemon-url", base])
         rc = await _run_command(args)
@@ -327,3 +336,78 @@ async def test_cli_against_running_daemon(capsys: pytest.CaptureFixture[str]) ->
         assert rc == 0
         out = json.loads(capsys.readouterr().out)
         assert len(out["devices"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_metrics_omit_stale_telemetry_when_offline_or_disconnected() -> None:
+    mgr = FakeBoschDryManager()
+    app = create_app(mgr)  # type: ignore[arg-type]
+
+    async with TestServer(app) as server:
+        base = str(server.make_url("")).rstrip("/")
+        async with ClientSession() as http:
+            # 1) Offline device (e.g. cut off via smart plug): keep availability,
+            # identity, and last-seen timestamps; omit all live telemetry/state.
+            mgr.record.update_info({**mgr.record.info, "online": False})  # type: ignore[arg-type]
+            async with http.get(f"{base}/metrics") as r:
+                assert r.status == 200
+                text = await r.text()
+                assert "bosch_dry_mqtt_connected 1.0" in text
+                assert 'bosch_dry_online{name="Dry 6000i v2",serial="86DM-580-999"} 0.0' in text
+                assert "bosch_dry_info{" in text
+                assert "bosch_dry_sensor_timestamp_seconds{" in text
+                assert "bosch_dry_last_shadow_timestamp_seconds{" in text
+                assert "bosch_dry_last_sensor_timestamp_seconds{" in text
+                for omitted in (
+                    "bosch_dry_power_on{",
+                    "bosch_dry_drying{",
+                    "bosch_dry_idle{",
+                    "bosch_dry_action{",
+                    "bosch_dry_mode{",
+                    "bosch_dry_humidity_percent{",
+                    "bosch_dry_target_humidity_percent{",
+                    "bosch_dry_temperature_celsius{",
+                    "bosch_dry_water_tank_full{",
+                    "bosch_dry_defrosting{",
+                    "bosch_dry_condensate_pump_running{",
+                    "bosch_dry_child_lock_enabled{",
+                    "bosch_dry_display_enabled{",
+                    "bosch_dry_off_timer_remaining_seconds{",
+                    "bosch_dry_laundry_timer_remaining_seconds{",
+                    "bosch_dry_signal_strength_dbm{",
+                    "bosch_dry_signal_quality{",
+                ):
+                    assert omitted not in text, f"Unexpected stale metric emitted: {omitted}"
+
+            # 2) Device returns online before publishing a fresh sensor reading:
+            # shadow/online metrics resume, but pre-outage sensor metrics stay omitted.
+            mgr.record.update_info({**mgr.record.info, "online": True})  # type: ignore[arg-type]
+            async with http.get(f"{base}/metrics") as r:
+                assert r.status == 200
+                text = await r.text()
+                assert 'bosch_dry_online{name="Dry 6000i v2",serial="86DM-580-999"} 1.0' in text
+                assert 'bosch_dry_power_on{name="Dry 6000i v2",serial="86DM-580-999"} 1.0' in text
+                assert 'bosch_dry_target_humidity_percent{name="Dry 6000i v2",serial="86DM-580-999"} 55.0' in text
+                assert "bosch_dry_humidity_percent{" not in text
+                assert "bosch_dry_temperature_celsius{" not in text
+                assert "bosch_dry_drying{" not in text
+                assert "bosch_dry_defrosting{" not in text
+
+            # 3) Fresh sensor reading arrives: full telemetry resumes.
+            mgr.record.update_sensor({**mgr.record.sensor, "timestamp": 1_700_005_000, "relHumidity": 58})  # type: ignore[arg-type]
+            async with http.get(f"{base}/metrics") as r:
+                assert r.status == 200
+                text = await r.text()
+                assert 'bosch_dry_humidity_percent{name="Dry 6000i v2",serial="86DM-580-999"} 58.0' in text
+                assert 'bosch_dry_drying{name="Dry 6000i v2",serial="86DM-580-999"} 1.0' in text
+
+            # 4) MQTT disconnected: omit online and all live telemetry metrics.
+            mgr.mqtt_connected = False
+            async with http.get(f"{base}/metrics") as r:
+                assert r.status == 200
+                text = await r.text()
+                assert "bosch_dry_mqtt_connected 0.0" in text
+                assert "bosch_dry_info{" in text
+                assert "bosch_dry_online{" not in text
+                assert "bosch_dry_humidity_percent{" not in text
+                assert "bosch_dry_power_on{" not in text

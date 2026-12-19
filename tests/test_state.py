@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import stat
 
 import pytest
@@ -164,12 +165,13 @@ def test_state_cache_roundtrip_and_seed_precedence(tmp_path) -> None:
     assert rec.serial in loaded
     assert loaded[rec.serial]["info"]["matterPasscode"] == "<REDACTED>"
 
-    # Fresh record seeded from cache gets sensor/meta/info
+    # Fresh record seeded from cache gets sensor/meta/info (without stale online flag)
     fresh = DeviceRecord(serial=rec.serial)
     fresh.seed_from_cache(loaded[rec.serial])
     assert fresh.sensor["relHumidity"] == 50
     assert fresh.metadata is not None
     assert fresh.name == "Basement Dry"
+    assert fresh.is_online is None
 
     # Live data is NOT overwritten by cache
     live = DeviceRecord(serial=rec.serial)
@@ -191,3 +193,44 @@ def test_redact_sensitive_strips_matter_secrets() -> None:
     assert redacted["nested"]["qrCode"] == "<REDACTED>"
     assert redacted["nested"]["discriminator"] == "<REDACTED>"
     assert redacted["nested"]["firmwareVersion"] == "1.0"
+
+
+def test_retained_replay_does_not_bump_timestamps_or_clear_sensor_staleness() -> None:
+    t1 = datetime(2026, 12, 18, 22, 38, 48, tzinfo=UTC)
+    t2 = datetime(2026, 12, 19, 1, 50, 0, tzinfo=UTC)
+    t3 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+
+    rec = DeviceRecord(serial="86DM-580-001")
+    rec.update_info({"online": True})
+    assert rec.merge_shadow({"reported": {"powerEnabled": True, "opMode": "auto"}}, now=t1) is True
+    assert rec.last_shadow_at == t1
+
+    sensor = {"timestamp": 1_797_633_528, "relHumidity": 46, "roomTemperature": 18.5, "defrostingActive": True}
+    assert rec.update_sensor(sensor, now=t1) is True
+    assert rec.last_sensor_at == t1
+    assert rec.sensor_stale is False
+
+    # Device goes offline (e.g. smart plug switched off)
+    assert rec.update_info({"online": False}) is True
+    assert rec.is_online is False
+    assert rec.sensor_stale is True
+
+    # MQTT reconnect replays the exact same retained shadow & sensor payloads
+    assert rec.merge_shadow({"reported": {"powerEnabled": True, "opMode": "auto"}}, now=t2) is False
+    assert rec.last_shadow_at == t1
+    assert rec.update_sensor(dict(sensor), now=t2) is False
+    assert rec.last_sensor_at == t1
+    assert rec.sensor_stale is True
+
+    # Device powers back on: sensor remains stale until a fresh reading arrives
+    assert rec.update_info({"online": True}) is True
+    assert rec.is_online is True
+    assert rec.sensor_stale is True
+    assert rec.update_sensor(dict(sensor), now=t3) is False
+    assert rec.sensor_stale is True
+
+    # Fresh reading clears sensor_stale and advances last_sensor_at
+    fresh_sensor = {**sensor, "timestamp": 1_797_674_400, "relHumidity": 52, "defrostingActive": False}
+    assert rec.update_sensor(fresh_sensor, now=t3) is True
+    assert rec.last_sensor_at == t3
+    assert rec.sensor_stale is False

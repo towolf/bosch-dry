@@ -67,7 +67,20 @@ def _fmt_humidity_bar(current: float | None, target: float | None, width: int = 
     return CYAN(bar)
 
 
-def _fmt_action(power: bool | None, action: str | None) -> str:
+def _fmt_action(
+    power: bool | None, action: str | None, *, online: bool | None = None
+) -> str:
+    if online is False:
+        last_label = (
+            "off"
+            if power is False or action == "off"
+            else "idle"
+            if action == "idle"
+            else "drying"
+            if power is True
+            else "unknown"
+        )
+        return f"{BOLD_RED('OFFLINE')} {DIM(f'(last reported: {last_label})')}"
     if power is None:
         return DIM("UNKNOWN")
     if not power or action == "off":
@@ -119,7 +132,9 @@ def print_status(state: dict[str, Any]) -> None:
     mode = state.get("mode") or "—"
     modes = state.get("available_modes") or []
 
-    print(f"  State:        {_fmt_action(state.get('power'), state.get('action'))}")
+    print(
+        f"  State:        {_fmt_action(state.get('power'), state.get('action'), online=online)}"
+    )
     mode_hint = DIM(f"  ({', '.join(modes)})") if modes else ""
     print(f"  Mode:         {BOLD(str(mode))}{mode_hint}")
 
@@ -646,7 +661,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.set_defaults(raw=False, refresh=False)
+
+    sub = parser.add_subparsers(dest="command")
+    sub.default = "status"
 
     p_login = sub.add_parser("login", parents=[sub_common], help="Authenticate with Bosch SingleKey ID")
     p_login.add_argument(
@@ -669,7 +687,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("devices", parents=[sub_common], help="List discovered Bosch Bacon devices")
 
-    p_status = sub.add_parser("status", parents=[sub_common], help="Show current dehumidifier status")
+    p_status = sub.add_parser(
+        "status",
+        parents=[sub_common],
+        help="Show current dehumidifier status (default)",
+    )
     p_status.add_argument(
         "--raw", action="store_true", help="Dump redacted raw shadow/sensor/meta/info JSON"
     )

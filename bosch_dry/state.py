@@ -132,13 +132,31 @@ class DeviceRecord:
     last_shadow_at: datetime | None = None
     last_sensor_at: datetime | None = None
     meta_stale: bool = False
+    sensor_stale: bool = False
 
-    def merge_shadow(self, state: dict[str, Any], now: datetime | None = None) -> None:
-        """Merge a full or delta shadow payload without dropping known fields."""
+    @property
+    def is_online(self) -> bool | None:
+        info = self.info or {}
+        online_val = info.get("online")
+        if isinstance(online_val, bool):
+            return online_val
+        gateway = info.get("gateway")
+        if isinstance(gateway, dict) and isinstance(gateway.get("online"), bool):
+            return gateway["online"]
+        return None
+
+    def merge_shadow(self, state: dict[str, Any], now: datetime | None = None) -> bool:
+        """Merge a full or delta shadow payload without dropping known fields.
+
+        Returns True when this is the first shadow or any field value changed.
+        """
         if not isinstance(state, dict):
-            return
+            return False
         prev_power = self.reported.get("powerEnabled")
         prev_mode = self.reported.get("opMode")
+        prev_reported = dict(self.reported)
+        prev_desired = dict(self.desired)
+        first_shadow = self.last_shadow_at is None
 
         incoming_reported = state.get("reported")
         if isinstance(incoming_reported, dict):
@@ -152,8 +170,14 @@ class DeviceRecord:
                 if v is not None:
                     self.desired[k] = v
 
+        changed = (
+            first_shadow
+            or self.reported != prev_reported
+            or self.desired != prev_desired
+        )
+
         if (
-            self.last_shadow_at is not None
+            not first_shadow
             and (
                 self.reported.get("powerEnabled") != prev_power
                 or self.reported.get("opMode") != prev_mode
@@ -165,23 +189,42 @@ class DeviceRecord:
         if title:
             self.persisted_title = title
 
-        self.last_shadow_at = now or datetime.now(UTC)
+        if changed:
+            self.last_shadow_at = now or datetime.now(UTC)
+        return changed
 
     def update_sensor(
         self, sensor: dict[str, Any] | None, now: datetime | None = None
-    ) -> None:
-        if isinstance(sensor, dict):
-            self.sensor = dict(sensor)
-            self.last_sensor_at = now or datetime.now(UTC)
+    ) -> bool:
+        """Store a sensor reading if it changed; returns True when updated."""
+        if not isinstance(sensor, dict):
+            return False
+        if self.sensor == sensor and self.last_sensor_at is not None:
+            return False
+        self.sensor = dict(sensor)
+        self.last_sensor_at = now or datetime.now(UTC)
+        if self.is_online is not False:
+            self.sensor_stale = False
+        return True
 
-    def update_metadata(self, metadata: dict[str, Any] | None) -> None:
-        if isinstance(metadata, dict):
-            self.metadata = metadata
-            self.meta_stale = False
+    def update_metadata(self, metadata: dict[str, Any] | None) -> bool:
+        """Store device capability metadata; returns True when changed."""
+        if not isinstance(metadata, dict):
+            return False
+        changed = self.metadata != metadata
+        self.metadata = metadata
+        self.meta_stale = False
+        return changed
 
-    def update_info(self, info: dict[str, Any] | None) -> None:
-        if isinstance(info, dict):
-            self.info = info
+    def update_info(self, info: dict[str, Any] | None) -> bool:
+        """Store device info payload; marks cached sensor stale when offline."""
+        if not isinstance(info, dict):
+            return False
+        changed = self.info != info
+        self.info = info
+        if self.is_online is False:
+            self.sensor_stale = True
+        return changed
 
     def to_cache_dict(self) -> dict[str, Any]:
         """Serialize push-only topics (redacted) so restarts keep last readings & meta."""
@@ -206,7 +249,14 @@ class DeviceRecord:
         if self.metadata is None and isinstance(cached.get("metadata"), dict):
             self.metadata = cached["metadata"]
         if self.info is None and isinstance(cached.get("info"), dict):
-            self.info = cached["info"]
+            # Never trust a cached online flag across restarts; wait for live topics/info.
+            cached_info = dict(cached["info"])
+            cached_info.pop("online", None)
+            if isinstance(cached_info.get("gateway"), dict):
+                gw = dict(cached_info["gateway"])
+                gw.pop("online", None)
+                cached_info["gateway"] = gw
+            self.info = cached_info
 
     @property
     def name(self) -> str:
@@ -340,11 +390,7 @@ class DeviceRecord:
         off_minutes, off_ends = self.off_timer_info(now=now)
         on_minutes, on_ends = self.on_timer_info(now=now)
 
-        online_val = info.get("online")
-        if not isinstance(online_val, bool):
-            online_val = (
-                gateway.get("online") if isinstance(gateway.get("online"), bool) else None
-            )
+        online_val = self.is_online
 
         signal_strength = info.get("signalStrength")
         if signal_strength is None:

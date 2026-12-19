@@ -53,11 +53,12 @@ class BoschDryCollector:
         records = self._manager.list_records()
 
         # --- Daemon & connection health ---
+        mqtt_connected = bool(health.get("mqtt_connected"))
         g_mqtt = GaugeMetricFamily(
             "bosch_dry_mqtt_connected",
             "Bosch Bacon MQTT broker connection state (1=connected, 0=disconnected)",
         )
-        g_mqtt.add_metric([], 1.0 if health.get("mqtt_connected") else 0.0)
+        g_mqtt.add_metric([], 1.0 if mqtt_connected else 0.0)
         yield g_mqtt
 
         g_devices = GaugeMetricFamily(
@@ -152,31 +153,76 @@ class BoschDryCollector:
             st = record.to_dict(now=now)
             lv = [str(st["serial"]), str(st["name"])]
 
-            if isinstance(st["online"], bool):
-                g_online.add_metric(lv, 1.0 if st["online"] else 0.0)
+            # Always emit static device identity and last-seen timestamps so
+            # Prometheus/Grafana can still list the device and track reading
+            # age while offline or disconnected.
+            measured_ts = _iso_to_epoch(st["sensor_measured_at"])
+            if measured_ts is not None:
+                g_sensor_measured.add_metric(lv, measured_ts)
+            shadow_ts = _iso_to_epoch(st["last_shadow_at"])
+            if shadow_ts is not None:
+                g_last_shadow.add_metric(lv, shadow_ts)
+            sensor_ts = _iso_to_epoch(st["last_sensor_at"])
+            if sensor_ts is not None:
+                g_last_sensor.add_metric(lv, sensor_ts)
+
+            g_info.add_metric(
+                [
+                    str(st["serial"]),
+                    str(st["name"]),
+                    str(st["model"] or ""),
+                    str(st["device_type"] or ""),
+                    str(st["firmware_version"] or ""),
+                    str(st["appliance_firmware_version"] or ""),
+                    str(st["hardware_version"] or ""),
+                    str(st["signal_quality"] or ""),
+                ],
+                1.0,
+            )
+
+            # Without an active MQTT session we cannot observe live availability
+            # or telemetry; omit them so Prometheus marks those series stale.
+            if not mqtt_connected:
+                continue
+
+            online = st["online"]
+            if isinstance(online, bool):
+                g_online.add_metric(lv, 1.0 if online else 0.0)
+
+            # When a device is offline (e.g. switched off via a smart plug),
+            # Bosch cloud keeps retaining the last shadow and sensor payloads
+            # indefinitely. Omit live state/telemetry metrics until the device
+            # is confirmed online again so Prometheus marks them stale instead
+            # of flat-lining old values.
+            if online is not True:
+                continue
+
+            sensor_fresh = not record.sensor_stale
+
             if isinstance(st["power"], bool):
                 g_power.add_metric(lv, 1.0 if st["power"] else 0.0)
-            if st["action"] is not None:
+            if st["action"] is not None and (sensor_fresh or st["action"] == "off"):
                 g_drying.add_metric(lv, 1.0 if st["action"] == "drying" else 0.0)
                 for action_name in _ACTIONS:
                     g_action.add_metric(
                         [*lv, action_name],
                         1.0 if st["action"] == action_name else 0.0,
                     )
-            if isinstance(st["idle"], bool):
-                g_idle.add_metric(lv, 1.0 if st["idle"] else 0.0)
-            if isinstance(st["current_humidity"], (int, float)):
-                g_hum.add_metric(lv, float(st["current_humidity"]))
             if isinstance(st["target_humidity"], (int, float)):
                 g_target.add_metric(lv, float(st["target_humidity"]))
-            if isinstance(st["room_temperature"], (int, float)):
-                g_temp.add_metric(lv, float(st["room_temperature"]))
-            if isinstance(st["water_tank_full"], bool):
-                g_tank.add_metric(lv, 1.0 if st["water_tank_full"] else 0.0)
-            if isinstance(st["defrosting"], bool):
-                g_defrost.add_metric(lv, 1.0 if st["defrosting"] else 0.0)
-            if isinstance(st["condensate_pump_running"], bool):
-                g_pump.add_metric(lv, 1.0 if st["condensate_pump_running"] else 0.0)
+            if sensor_fresh:
+                if isinstance(st["idle"], bool):
+                    g_idle.add_metric(lv, 1.0 if st["idle"] else 0.0)
+                if isinstance(st["current_humidity"], (int, float)):
+                    g_hum.add_metric(lv, float(st["current_humidity"]))
+                if isinstance(st["room_temperature"], (int, float)):
+                    g_temp.add_metric(lv, float(st["room_temperature"]))
+                if isinstance(st["water_tank_full"], bool):
+                    g_tank.add_metric(lv, 1.0 if st["water_tank_full"] else 0.0)
+                if isinstance(st["defrosting"], bool):
+                    g_defrost.add_metric(lv, 1.0 if st["defrosting"] else 0.0)
+                if isinstance(st["condensate_pump_running"], bool):
+                    g_pump.add_metric(lv, 1.0 if st["condensate_pump_running"] else 0.0)
             if isinstance(st["child_lock"], bool):
                 g_lock.add_metric(lv, 1.0 if st["child_lock"] else 0.0)
             if isinstance(st["display_enabled"], bool):
@@ -203,30 +249,6 @@ class BoschDryCollector:
                         [*lv, mode_name],
                         1.0 if st["mode"] == mode_name else 0.0,
                     )
-
-            measured_ts = _iso_to_epoch(st["sensor_measured_at"])
-            if measured_ts is not None:
-                g_sensor_measured.add_metric(lv, measured_ts)
-            shadow_ts = _iso_to_epoch(st["last_shadow_at"])
-            if shadow_ts is not None:
-                g_last_shadow.add_metric(lv, shadow_ts)
-            sensor_ts = _iso_to_epoch(st["last_sensor_at"])
-            if sensor_ts is not None:
-                g_last_sensor.add_metric(lv, sensor_ts)
-
-            g_info.add_metric(
-                [
-                    str(st["serial"]),
-                    str(st["name"]),
-                    str(st["model"] or ""),
-                    str(st["device_type"] or ""),
-                    str(st["firmware_version"] or ""),
-                    str(st["appliance_firmware_version"] or ""),
-                    str(st["hardware_version"] or ""),
-                    str(st["signal_quality"] or ""),
-                ],
-                1.0,
-            )
 
         for family in (
             g_online,
