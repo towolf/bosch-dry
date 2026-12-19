@@ -317,6 +317,23 @@ async def test_daemon_surplus_http_metrics_and_cli(capsys: pytest.CaptureFixture
                 assert "PV surplus:" in pretty_status
                 assert "enabled (power)" in pretty_status
                 assert "+2100 W" in pretty_status
+                assert "allowed range" not in pretty_status
+                assert "(auto, night, laundry)" not in pretty_status
+                lines = [line.strip() for line in pretty_status.splitlines() if line.strip()]
+                status_idx = next(i for i, ln in enumerate(lines) if ln.startswith("Status:"))
+                assert lines[status_idx + 1].startswith("Info:")
+                assert "tank OK" in lines[status_idx]
+                assert "lock unlocked" in lines[status_idx]
+                assert "display on" in lines[status_idx]
+                assert "laundry constant" in lines[status_idx]
+
+                # Verbose mode (-v) reveals allowed humidity range and mode list
+                args = cli_parser.parse_args(["-v", "--daemon-url", base])
+                rc = await _run_command(args)
+                assert rc == 0
+                verbose_status = capsys.readouterr().out
+                assert "allowed range:" in verbose_status
+                assert "(auto, night, laundry)" in verbose_status
 
                 async with http.get(f"{base}/metrics") as r:
                     text = await r.text()

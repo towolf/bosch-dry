@@ -154,7 +154,7 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
+        "w": 3,
         "x": 4,
         "y": 0
       },
@@ -214,8 +214,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 8,
+        "w": 3,
+        "x": 7,
         "y": 0
       },
       "id": 3,
@@ -286,7 +286,7 @@
       "gridPos": {
         "h": 4,
         "w": 4,
-        "x": 12,
+        "x": 10,
         "y": 0
       },
       "id": 4,
@@ -362,8 +362,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 16,
+        "w": 3,
+        "x": 14,
         "y": 0
       },
       "id": 5,
@@ -438,8 +438,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 20,
+        "w": 3,
+        "x": 17,
         "y": 0
       },
       "id": 6,
@@ -879,6 +879,29 @@
                 ]
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "PV Surplus"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "options": {
+                      "1": {
+                        "color": "yellow",
+                        "index": 0,
+                        "text": "Surplus"
+                      }
+                    },
+                    "type": "value"
+                  }
+                ]
+              }
+            ]
           }
         ]
       },
@@ -940,6 +963,15 @@
           "expr": "(bosch_dry_condensate_pump_running{name=\"$device\"} > 0) and bosch_dry_online{name=\"$device\"} == 1",
           "legendFormat": "Pump",
           "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "KPpPjoRgk"
+          },
+          "expr": "bosch_dry_surplus_active > 0",
+          "legendFormat": "PV Surplus",
+          "refId": "E"
         }
       ],
       "title": "Operating State & Flags Timeline",
@@ -1303,6 +1335,37 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "Surplus Poll"
+            },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "red"
+                    },
+                    {
+                      "color": "green",
+                      "value": 200
+                    },
+                    {
+                      "color": "red",
+                      "value": 300
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "Token TTL"
             },
             "properties": [
@@ -1384,6 +1447,16 @@
             "type": "prometheus",
             "uid": "KPpPjoRgk"
           },
+          "expr": "bosch_dry_surplus_last_poll_status",
+          "instant": true,
+          "legendFormat": "Surplus Poll",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "KPpPjoRgk"
+          },
           "expr": "clamp_min(bosch_dry_token_expiry_timestamp_seconds - time(), 0)",
           "instant": true,
           "legendFormat": "Token TTL",
@@ -1391,6 +1464,92 @@
         }
       ],
       "title": "Exporter Health",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "KPpPjoRgk"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [
+            {
+              "options": {
+                "0": {
+                  "color": "semi-dark-yellow",
+                  "index": 0,
+                  "text": "Paused"
+                },
+                "1": {
+                  "color": "text",
+                  "index": 1,
+                  "text": "Waiting"
+                },
+                "2": {
+                  "color": "green",
+                  "index": 2,
+                  "text": "Active"
+                }
+              },
+              "type": "value"
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "semi-dark-yellow"
+              },
+              {
+                "color": "text",
+                "value": 1
+              },
+              {
+                "color": "green",
+                "value": 2
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 0
+      },
+      "id": 14,
+      "options": {
+        "colorMode": "background_solid",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "KPpPjoRgk"
+          },
+          "expr": "bosch_dry_surplus_enabled * (1 + bosch_dry_surplus_active)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "PV Surplus",
       "type": "stat"
     }
   ],

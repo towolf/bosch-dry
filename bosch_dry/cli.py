@@ -115,7 +115,7 @@ def _fmt_local_time(iso_str: str | None) -> str:
         return iso_str
 
 
-def print_status(state: dict[str, Any]) -> None:
+def print_status(state: dict[str, Any], *, verbose: bool = False) -> None:
     """Pretty-print dehumidifier status in terminal style."""
     name = state.get("name") or state.get("serial")
     model = state.get("model")
@@ -142,60 +142,26 @@ def print_status(state: dict[str, Any]) -> None:
     print(
         f"  State:        {_fmt_action(state.get('power'), state.get('action'), online=online)}"
     )
-    mode_hint = DIM(f"  ({', '.join(modes)})") if modes else ""
+    mode_hint = DIM(f"  ({', '.join(modes)})") if (verbose and modes) else ""
     print(f"  Mode:         {BOLD(str(mode))}{mode_hint}")
 
     cur_h_str = f"{cur_h:g}%" if cur_h is not None else DIM("N/A")
     tgt_h_str = f"{tgt_h:g}%" if tgt_h is not None else DIM("N/A")
-    bounds = f"{state.get('humidity_min', 40)}–{state.get('humidity_max', 70)}% step {state.get('humidity_step', 5)}%"
     print(
         f"  Humidity:     {BOLD(cur_h_str)} / target {BOLD(tgt_h_str)}  "
         f"{_fmt_humidity_bar(cur_h, tgt_h)}"
     )
-    print(f"                {DIM(f'allowed range: {bounds}')}")
+    if verbose:
+        bounds = f"{state.get('humidity_min', 40)}–{state.get('humidity_max', 70)}% step {state.get('humidity_step', 5)}%"
+        print(f"                {DIM(f'allowed range: {bounds}')}")
 
     temp_str = f"{temp:.1f} °C" if isinstance(temp, (int, float)) else DIM("N/A")
     print(f"  Temperature:  {temp_str}")
-
-    tank = _fmt_bool_flag(state.get("water_tank_full"), "FULL", "OK", warn=True)
-    defrost = _fmt_bool_flag(state.get("defrosting"), "ACTIVE", "no")
-    print(f"  Water tank:   {tank}    Defrosting: {defrost}")
-
-    if state.get("condensate_pump_running") is not None:
-        pump = _fmt_bool_flag(state.get("condensate_pump_running"), "RUNNING", "idle")
-        print(f"  Pump:         {pump}")
-
-    lock_val = state.get("child_lock")
-    lock_str = (
-        YELLOW("locked")
-        if lock_val is True
-        else GREEN("unlocked")
-        if lock_val is False
-        else DIM("unknown")
-    )
-    disp_val = state.get("display_enabled")
-    disp_str = (
-        GREEN("on")
-        if disp_val is True
-        else DIM("off")
-        if disp_val is False
-        else DIM("unknown")
-    )
-    print(f"  Child lock:   {lock_str}    Display: {disp_str}")
 
     if state.get("off_timer_minutes"):
         off_min = state["off_timer_minutes"]
         off_ends = state.get("off_timer_ends_at")
         print(f"  Off timer:    {off_min}m remaining (ends {_fmt_local_time(off_ends)})")
-
-    if state.get("laundry_timer_hours") is not None:
-        hours = state["laundry_timer_hours"]
-        ends = state.get("laundry_timer_ends_at")
-        if hours == 0:
-            timer_str = "constant (no timer)"
-        else:
-            timer_str = f"{hours}h remaining (ends {_fmt_local_time(ends)})"
-        print(f"  Laundry:      {timer_str}")
 
     surplus = state.get("surplus")
     if isinstance(surplus, dict) and surplus.get("configured"):
@@ -221,6 +187,43 @@ def print_status(state: dict[str, Any]) -> None:
                 s_parts.append(RED(str(surplus["last_error"])))
         detail = f"  {' · '.join(s_parts)}" if s_parts else ""
         print(f"  PV surplus:   {s_badge}{detail}")
+
+    status_parts: list[str] = []
+    tank = _fmt_bool_flag(state.get("water_tank_full"), "FULL", "OK", warn=True)
+    status_parts.append(f"tank {tank}")
+    if state.get("defrosting") is not None:
+        defrost = _fmt_bool_flag(state.get("defrosting"), "ACTIVE", "no")
+        status_parts.append(f"defrost {defrost}")
+    if state.get("condensate_pump_running") is not None:
+        pump = _fmt_bool_flag(state.get("condensate_pump_running"), "RUNNING", "idle")
+        status_parts.append(f"pump {pump}")
+    lock_val = state.get("child_lock")
+    lock_str = (
+        YELLOW("locked")
+        if lock_val is True
+        else GREEN("unlocked")
+        if lock_val is False
+        else DIM("unknown")
+    )
+    status_parts.append(f"lock {lock_str}")
+    disp_val = state.get("display_enabled")
+    disp_str = (
+        GREEN("on")
+        if disp_val is True
+        else DIM("off")
+        if disp_val is False
+        else DIM("unknown")
+    )
+    status_parts.append(f"display {disp_str}")
+    if state.get("laundry_timer_hours") is not None:
+        hours = state["laundry_timer_hours"]
+        ends = state.get("laundry_timer_ends_at")
+        if hours == 0:
+            laundry_str = DIM("constant")
+        else:
+            laundry_str = f"{hours}h (ends {_fmt_local_time(ends)})"
+        status_parts.append(f"laundry {laundry_str}")
+    print(f"  Status:       {' · '.join(status_parts)}")
 
     meta_parts: list[str] = []
     if state.get("firmware_version"):
@@ -352,7 +355,7 @@ async def _daemon_request(
 
 
 async def _watch_via_daemon(
-    base_url: str, *, serial: str | None, as_json: bool
+    base_url: str, *, serial: str | None, as_json: bool, verbose: bool = False
 ) -> None:
     url = base_url.rstrip("/") + "/events"
     params = {"serial": serial} if serial else None
@@ -372,19 +375,23 @@ async def _watch_via_daemon(
                         event_type = line[6:].strip()
                     elif line.startswith("data:"):
                         payload = json.loads(line[5:].strip())
-                        _render_watch_event(event_type, payload, as_json=as_json)
+                        _render_watch_event(
+                            event_type, payload, as_json=as_json, verbose=verbose
+                        )
     except (ClientConnectorError, OSError) as err:
         raise DaemonUnavailable(str(err)) from err
 
 
-def _render_watch_event(event_type: str, payload: dict[str, Any], *, as_json: bool) -> None:
+def _render_watch_event(
+    event_type: str, payload: dict[str, Any], *, as_json: bool, verbose: bool = False
+) -> None:
     if as_json:
         print(json.dumps({"event": event_type, **payload}), flush=True)
         return
     ts = _fmt_local_time(payload.get("timestamp"))
     if event_type == "snapshot":
         for dev in payload.get("devices") or []:
-            print_status(dev)
+            print_status(dev, verbose=verbose)
             print()
         print(DIM("Watching for live updates (Ctrl-C to stop)..."), flush=True)
         return
@@ -547,7 +554,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                 if args.json:
                     print(json.dumps(data, indent=2))
                 else:
-                    print_status(data)
+                    print_status(data, verbose=args.verbose)
                 return 0
 
             if args.command == "on":
@@ -560,7 +567,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                     f"{serial_prefix}/power" if serial_prefix else "/power",
                     json_body=body,
                 )
-                _output_result(data, as_json=args.json)
+                _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
             if args.command == "off":
@@ -570,7 +577,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                     f"{serial_prefix}/power" if serial_prefix else "/power",
                     json_body={"on": False},
                 )
-                _output_result(data, as_json=args.json)
+                _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
             if args.command == "mode":
@@ -580,7 +587,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                     f"{serial_prefix}/mode" if serial_prefix else "/mode",
                     json_body={"mode": args.mode},
                 )
-                _output_result(data, as_json=args.json)
+                _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
             if args.command == "humidity":
@@ -590,7 +597,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                     f"{serial_prefix}/humidity" if serial_prefix else "/humidity",
                     json_body={"humidity": args.percent},
                 )
-                _output_result(data, as_json=args.json)
+                _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
             if args.command == "child-lock":
@@ -600,7 +607,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                     f"{serial_prefix}/child-lock" if serial_prefix else "/child-lock",
                     json_body={"enabled": args.state == "on"},
                 )
-                _output_result(data, as_json=args.json)
+                _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
             if args.command == "display":
@@ -610,7 +617,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                     f"{serial_prefix}/display" if serial_prefix else "/display",
                     json_body={"enabled": args.state == "on"},
                 )
-                _output_result(data, as_json=args.json)
+                _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
             if args.command == "off-timer":
@@ -620,7 +627,7 @@ async def _run_command(args: argparse.Namespace) -> int:
                     f"{serial_prefix}/off-timer" if serial_prefix else "/off-timer",
                     json_body={"minutes": args.minutes},
                 )
-                _output_result(data, as_json=args.json)
+                _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
             if args.command == "laundry-timer":
@@ -630,12 +637,15 @@ async def _run_command(args: argparse.Namespace) -> int:
                     f"{serial_prefix}/laundry-timer" if serial_prefix else "/laundry-timer",
                     json_body={"hours": args.hours},
                 )
-                _output_result(data, as_json=args.json)
+                _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
             if args.command == "watch":
                 await _watch_via_daemon(
-                    args.daemon_url, serial=args.serial, as_json=args.json
+                    args.daemon_url,
+                    serial=args.serial,
+                    as_json=args.json,
+                    verbose=args.verbose,
                 )
                 return 0
         except DaemonUnavailable:
@@ -669,49 +679,49 @@ async def _run_command(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(data, indent=2))
             else:
-                print_status(data)
+                print_status(data, verbose=args.verbose)
             return 0
 
         if args.command == "on":
             record = await mgr.set_power(True, mode=args.mode, serial=args.serial)
-            _output_result(record.to_dict(), as_json=args.json)
+            _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
             return 0
 
         if args.command == "off":
             record = await mgr.set_power(False, serial=args.serial)
-            _output_result(record.to_dict(), as_json=args.json)
+            _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
             return 0
 
         if args.command == "mode":
             record = await mgr.set_mode(args.mode, serial=args.serial)
-            _output_result(record.to_dict(), as_json=args.json)
+            _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
             return 0
 
         if args.command == "humidity":
             record, snapped = await mgr.set_humidity(args.percent, serial=args.serial)
             data = record.to_dict()
             data["applied_humidity"] = snapped
-            _output_result(data, as_json=args.json)
+            _output_result(data, as_json=args.json, verbose=args.verbose)
             return 0
 
         if args.command == "child-lock":
             record = await mgr.set_child_lock(args.state == "on", serial=args.serial)
-            _output_result(record.to_dict(), as_json=args.json)
+            _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
             return 0
 
         if args.command == "display":
             record = await mgr.set_display(args.state == "on", serial=args.serial)
-            _output_result(record.to_dict(), as_json=args.json)
+            _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
             return 0
 
         if args.command == "off-timer":
             record = await mgr.set_off_timer(args.minutes, serial=args.serial)
-            _output_result(record.to_dict(), as_json=args.json)
+            _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
             return 0
 
         if args.command == "laundry-timer":
             record = await mgr.set_laundry_timer(args.hours, serial=args.serial)
-            _output_result(record.to_dict(), as_json=args.json)
+            _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
             return 0
 
         if args.command == "watch":
@@ -722,7 +732,10 @@ async def _run_command(args: argparse.Namespace) -> int:
                 else [r.to_dict() for r in mgr.list_records()]
             )
             _render_watch_event(
-                "snapshot", {"devices": init_devices}, as_json=args.json
+                "snapshot",
+                {"devices": init_devices},
+                as_json=args.json,
+                verbose=args.verbose,
             )
             queue = mgr.subscribe()
             try:
@@ -740,11 +753,13 @@ async def _run_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _output_result(data: dict[str, Any], *, as_json: bool) -> None:
+def _output_result(
+    data: dict[str, Any], *, as_json: bool, verbose: bool = False
+) -> None:
     if as_json:
         print(json.dumps(data, indent=2))
     else:
-        print_status(data)
+        print_status(data, verbose=verbose)
 
 
 def build_parser() -> argparse.ArgumentParser:
