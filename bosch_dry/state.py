@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import gzip
 import json
 import math
 import os
@@ -12,6 +15,7 @@ import re
 import tempfile
 import time
 from typing import Any
+import zlib
 
 from homecom_alt.const import BACON_AP_TYPE, BACON_DH_TYPE, BACON_RAC_TYPE
 
@@ -21,6 +25,7 @@ DH_MODE_LAUNDRY = "laundry"
 DH_HUMIDITY_DEFAULTS: dict[str, int] = {"min": 40, "max": 70, "step": 5}
 DH_LAUNDRY_MAX_HOURS = 12
 DH_OFF_TIMER_MAX_MINUTES = 1440  # 24 hours
+DH_ON_TIMER_MAX_MINUTES = 1440  # 24 hours
 
 DEFAULT_CACHE_PATH = Path.home() / ".cache" / "bosch-dry" / "state.json"
 
@@ -117,6 +122,31 @@ def _epoch_to_iso(ts: Any) -> str | None:
         return None
 
 
+def decode_schedules_blob(raw: Any) -> Any | None:
+    """Decode a Bosch Bacon gzip+base64 ``schedules`` payload into JSON data."""
+    if isinstance(raw, (list, dict)):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text[0] in "[{":
+        try:
+            return json.loads(text)
+        except ValueError:
+            return None
+    try:
+        blob = base64.b64decode(text)
+    except (binascii.Error, ValueError):
+        return None
+    for decompress in (gzip.decompress, zlib.decompress, lambda b: b):
+        try:
+            decoded = decompress(blob)
+            return json.loads(decoded.decode("utf-8"))
+        except Exception:
+            continue
+    return None
+
+
 @dataclass
 class DeviceRecord:
     """Live in-memory state of one Bosch Bacon device."""
@@ -125,11 +155,14 @@ class DeviceRecord:
     device_type: str = BACON_DH_TYPE
     reported: dict[str, Any] = field(default_factory=dict)
     desired: dict[str, Any] = field(default_factory=dict)
+    schedule_reported: dict[str, Any] = field(default_factory=dict)
+    schedule_desired: dict[str, Any] = field(default_factory=dict)
     sensor: dict[str, Any] | None = None
     metadata: dict[str, Any] | None = None
     info: dict[str, Any] | None = None
     persisted_title: str | None = None
     last_shadow_at: datetime | None = None
+    last_schedule_at: datetime | None = None
     last_sensor_at: datetime | None = None
     meta_stale: bool = False
     sensor_stale: bool = False
@@ -191,6 +224,40 @@ class DeviceRecord:
 
         if changed:
             self.last_shadow_at = now or datetime.now(UTC)
+        return changed
+
+    def merge_schedule(
+        self, state: dict[str, Any] | None, now: datetime | None = None
+    ) -> bool:
+        """Merge a full or delta ``shadows/schedule`` payload.
+
+        Returns True when this is the first schedule or any field changed.
+        """
+        if not isinstance(state, dict):
+            return False
+        prev_reported = dict(self.schedule_reported)
+        prev_desired = dict(self.schedule_desired)
+        first = self.last_schedule_at is None
+
+        incoming_reported = state.get("reported")
+        if isinstance(incoming_reported, dict):
+            for k, v in incoming_reported.items():
+                if v is not None:
+                    self.schedule_reported[k] = v
+
+        incoming_desired = state.get("desired")
+        if isinstance(incoming_desired, dict):
+            for k, v in incoming_desired.items():
+                if v is not None:
+                    self.schedule_desired[k] = v
+
+        changed = (
+            first
+            or self.schedule_reported != prev_reported
+            or self.schedule_desired != prev_desired
+        )
+        if changed:
+            self.last_schedule_at = now or datetime.now(UTC)
         return changed
 
     def update_sensor(
@@ -376,6 +443,31 @@ class DeviceRecord:
     def on_timer_info(self, now: float | None = None) -> tuple[int | None, str | None]:
         return self._minute_timer_info("onTimestamp", now=now)
 
+    def schedule_info(self) -> dict[str, Any] | None:
+        """Return normalized ``shadows/schedule`` summary, or None if unseen."""
+        if not self.schedule_reported:
+            return None
+        rep = self.schedule_reported
+        raw_blob = rep.get("schedules")
+        decoded = decode_schedules_blob(raw_blob)
+        count: int | None = None
+        if isinstance(decoded, list):
+            count = len(decoded)
+        elif isinstance(decoded, dict):
+            nested = decoded.get("schedules")
+            count = len(nested) if isinstance(nested, list) else len(decoded)
+        idx = bacon_number(rep.get("idx"))
+        return {
+            "enabled": rep.get("on") if isinstance(rep.get("on"), bool) else None,
+            "active_index": int(idx) if idx is not None else None,
+            "timezone": rep.get("tz") if isinstance(rep.get("tz"), str) else None,
+            "type": rep.get("type") if isinstance(rep.get("type"), str) else None,
+            "env": rep.get("env") if isinstance(rep.get("env"), str) else None,
+            "count": count,
+            "programs": decoded,
+            "last_updated_at": _iso_or_none(self.last_schedule_at),
+        }
+
     def to_dict(self, now: float | None = None) -> dict[str, Any]:
         """Serialize normalized dehumidifier state for CLI and HTTP API."""
         sensor = self.sensor or {}
@@ -463,8 +555,9 @@ class DeviceRecord:
             "hardware_version": gateway.get("hardwareVersion") or info.get("hardwareVersion"),
             "signal_strength": signal_strength,
             "signal_quality": signal_quality,
-            "display_code": info.get("displayCode"),
-            "error_class": info.get("errorClass"),
+            "display_code": info.get("displayCode") or appliance.get("displayCode"),
+            "error_class": info.get("errorClass") or appliance.get("errorClass"),
+            "schedule": self.schedule_info(),
             "last_shadow_at": _iso_or_none(self.last_shadow_at),
             "last_sensor_at": _iso_or_none(self.last_sensor_at),
         }
@@ -476,10 +569,19 @@ class DeviceRecord:
             "device_type": self.device_type,
             "reported": dict(self.reported),
             "desired": dict(self.desired),
+            "schedule": (
+                {
+                    "reported": dict(self.schedule_reported),
+                    "desired": dict(self.schedule_desired),
+                }
+                if self.schedule_reported or self.schedule_desired
+                else None
+            ),
             "sensor": dict(self.sensor) if self.sensor is not None else None,
             "metadata": self.metadata,
             "info": redact_sensitive(self.info) if self.info is not None else None,
             "last_shadow_at": _iso_or_none(self.last_shadow_at),
+            "last_schedule_at": _iso_or_none(self.last_schedule_at),
             "last_sensor_at": _iso_or_none(self.last_sensor_at),
         }
 

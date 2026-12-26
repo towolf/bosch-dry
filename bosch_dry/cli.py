@@ -30,7 +30,12 @@ from .daemon import (
     run_daemon,
     surplus_config_from_args,
 )
-from .state import DH_LAUNDRY_MAX_HOURS, DH_OFF_TIMER_MAX_MINUTES, device_type_label
+from .state import (
+    DH_LAUNDRY_MAX_HOURS,
+    DH_OFF_TIMER_MAX_MINUTES,
+    DH_ON_TIMER_MAX_MINUTES,
+    device_type_label,
+)
 from .surplus import SURPLUS_STRATEGIES
 
 DEFAULT_DAEMON_URL = os.environ.get(
@@ -142,6 +147,19 @@ def print_status(state: dict[str, Any], *, verbose: bool = False) -> None:
     print(
         f"  State:        {_fmt_action(state.get('power'), state.get('action'), online=online)}"
     )
+
+    disp_code = state.get("display_code")
+    err_class = state.get("error_class")
+    if disp_code is not None or err_class is not None:
+        err_parts: list[str] = []
+        if disp_code is not None and str(disp_code) != "":
+            err_parts.append(str(disp_code))
+        if err_class is not None and str(err_class) != "":
+            err_parts.append(f"class {err_class}")
+        if err_parts:
+            print(f"  Error:        {BOLD_RED(' · '.join(err_parts))}")
+    elif verbose:
+        print(f"  Error:        {GREEN('none')}")
     mode_hint = DIM(f"  ({', '.join(modes)})") if (verbose and modes) else ""
     print(f"  Mode:         {BOLD(str(mode))}{mode_hint}")
 
@@ -162,6 +180,39 @@ def print_status(state: dict[str, Any], *, verbose: bool = False) -> None:
         off_min = state["off_timer_minutes"]
         off_ends = state.get("off_timer_ends_at")
         print(f"  Off timer:    {off_min}m remaining (ends {_fmt_local_time(off_ends)})")
+
+    if state.get("on_timer_minutes"):
+        on_min = state["on_timer_minutes"]
+        on_ends = state.get("on_timer_ends_at")
+        print(f"  On timer:     {on_min}m remaining (ends {_fmt_local_time(on_ends)})")
+
+    sched = state.get("schedule")
+    if isinstance(sched, dict):
+        sched_on = sched.get("enabled")
+        sched_badge = (
+            GREEN("on")
+            if sched_on is True
+            else DIM("off")
+            if sched_on is False
+            else DIM("unknown")
+        )
+        sched_parts: list[str] = []
+        if sched.get("active_index") is not None:
+            sched_parts.append(f"#{sched['active_index']}")
+        if sched.get("count") is not None:
+            cnt = sched["count"]
+            sched_parts.append(f"{cnt} program{'s' if cnt != 1 else ''}")
+        if sched.get("timezone"):
+            sched_parts.append(str(sched["timezone"]))
+        if verbose and sched.get("type"):
+            sched_parts.append(str(sched["type"]))
+        sched_detail = f"  {DIM(' · '.join(sched_parts))}" if sched_parts else ""
+        print(f"  Schedule:     {sched_badge}{sched_detail}")
+        if verbose and sched.get("programs"):
+            formatted = json.dumps(sched["programs"], separators=(",", ":"))
+            if len(formatted) > 200:
+                formatted = formatted[:197] + "..."
+            print(f"                {DIM(formatted)}")
 
     surplus = state.get("surplus")
     if isinstance(surplus, dict) and surplus.get("configured"):
@@ -630,6 +681,16 @@ async def _run_command(args: argparse.Namespace) -> int:
                 _output_result(data, as_json=args.json, verbose=args.verbose)
                 return 0
 
+            if args.command == "on-timer":
+                data = await _daemon_request(
+                    args.daemon_url,
+                    "POST",
+                    f"{serial_prefix}/on-timer" if serial_prefix else "/on-timer",
+                    json_body={"minutes": args.minutes},
+                )
+                _output_result(data, as_json=args.json, verbose=args.verbose)
+                return 0
+
             if args.command == "laundry-timer":
                 data = await _daemon_request(
                     args.daemon_url,
@@ -716,6 +777,11 @@ async def _run_command(args: argparse.Namespace) -> int:
 
         if args.command == "off-timer":
             record = await mgr.set_off_timer(args.minutes, serial=args.serial)
+            _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
+            return 0
+
+        if args.command == "on-timer":
+            record = await mgr.set_on_timer(args.minutes, serial=args.serial)
             _output_result(record.to_dict(), as_json=args.json, verbose=args.verbose)
             return 0
 
@@ -875,6 +941,17 @@ def build_parser() -> argparse.ArgumentParser:
         "minutes",
         type=int,
         help=f"0 to cancel, or 1..{DH_OFF_TIMER_MAX_MINUTES} minutes",
+    )
+
+    p_on_timer = sub.add_parser(
+        "on-timer",
+        parents=[sub_common],
+        help=f"Schedule power-on in minutes (0 cancels, 1..{DH_ON_TIMER_MAX_MINUTES})",
+    )
+    p_on_timer.add_argument(
+        "minutes",
+        type=int,
+        help=f"0 to cancel, or 1..{DH_ON_TIMER_MAX_MINUTES} minutes",
     )
 
     p_timer = sub.add_parser(

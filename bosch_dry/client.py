@@ -25,13 +25,14 @@ from homecom_alt import (
     decode_jwt_exp,
     decode_jwt_sub,
 )
-from homecom_alt.bacon import bacon_host, mask_serial
+from homecom_alt.bacon import SHADOW_SCHEDULE, bacon_host, mask_serial
 from homecom_alt.const import BACON_DH_TYPE, BACON_USER_AGENT
 
 from .auth import DEFAULT_CONFIG_PATH, AuthConfig, ConfigStore
 from .state import (
     DH_LAUNDRY_MAX_HOURS,
     DH_OFF_TIMER_MAX_MINUTES,
+    DH_ON_TIMER_MAX_MINUTES,
     DeviceRecord,
     StateCache,
     _parse_iso,
@@ -476,6 +477,19 @@ class BoschDryManager:
                     "Initial shadow read failed for %s: %s", mask_serial(serial), err
                 )
 
+            # Best-effort read of the device's schedule shadow.
+            try:
+                sched = await self._mqtt.async_get_shadow(
+                    serial, SHADOW_SCHEDULE, timeout=5.0
+                )
+                record.merge_schedule(sched)
+            except ApiError as err:
+                _LOGGER.debug(
+                    "Initial schedule shadow read skipped for %s: %s",
+                    mask_serial(serial),
+                    err,
+                )
+
         # Wait briefly for a live topics/sensor push triggered by our initial
         # presence heartbeat even if we seeded an older reading from disk cache.
         if self._sensor_wait_seconds > 0 and missing_live_sensor:
@@ -539,6 +553,14 @@ class BoschDryManager:
             if record.update_metadata(facade.metadata):
                 self._save_state_cache()
                 self._emit("meta", serial=serial)
+        elif channel_path in (
+            "shadows/schedule/get/accepted",
+            "shadows/schedule/update/accepted",
+        ):
+            if isinstance(payload, dict):
+                state = payload.get("state")
+                if isinstance(state, dict) and record.merge_schedule(state):
+                    self._emit("schedule", serial=serial)
         elif channel_path == "topics/info":
             was_online = record.is_online
             if record.update_info(facade.info):
@@ -658,6 +680,12 @@ class BoschDryManager:
             await self.send_heartbeat()
         shadow = await facade.async_update()
         record.merge_shadow(shadow)
+        if self._mqtt is not None:
+            with suppress(ApiError):
+                sched = await self._mqtt.async_get_shadow(
+                    resolved, SHADOW_SCHEDULE, timeout=5.0
+                )
+                record.merge_schedule(sched)
         if facade.info is not None:
             record.update_info(facade.info)
         if facade.metadata is not None:
@@ -730,6 +758,22 @@ class BoschDryManager:
         assert self._mqtt is not None
         end = int(time.time()) + minutes * 60 if minutes else 0
         await self._mqtt.async_set_desired(resolved, {"offTimestamp": end})
+        return await self._after_control(resolved)
+
+    async def set_on_timer(
+        self, minutes: int, *, serial: str | None = None
+    ) -> DeviceRecord:
+        """Schedule power-on after ``minutes`` (0 cancels)."""
+        await self._ensure_connected()
+        resolved, _, _ = self._prepare_control(serial)
+        minutes = int(minutes)
+        if not 0 <= minutes <= DH_ON_TIMER_MAX_MINUTES:
+            raise ValueError(
+                f"On timer must be between 0 (cancel) and {DH_ON_TIMER_MAX_MINUTES} minutes"
+            )
+        assert self._mqtt is not None
+        end = int(time.time()) + minutes * 60 if minutes else 0
+        await self._mqtt.async_set_desired(resolved, {"onTimestamp": end})
         return await self._after_control(resolved)
 
     async def set_laundry_timer(

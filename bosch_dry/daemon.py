@@ -325,6 +325,25 @@ def create_app(
             return _error_response(502, str(err))
         return web.json_response(record.to_dict())
 
+    async def handle_on_timer(request: web.Request) -> web.Response:
+        mgr = request.app[_MANAGER_KEY]
+        body = await _read_json(request)
+        raw_minutes = body.get("minutes")
+        if raw_minutes is None or isinstance(raw_minutes, bool):
+            return _error_response(400, "Missing required integer field 'minutes'")
+        try:
+            minutes = int(raw_minutes)
+            record = await mgr.set_on_timer(
+                minutes, serial=_extract_serial(request)
+            )
+        except DeviceNotFoundError as err:
+            return _error_response(404, str(err))
+        except (TypeError, ValueError) as err:
+            return _error_response(400, str(err))
+        except (AuthFailedError, ApiError, BoschDryError) as err:
+            return _error_response(502, str(err))
+        return web.json_response(record.to_dict())
+
     async def handle_laundry_timer(request: web.Request) -> web.Response:
         mgr = request.app[_MANAGER_KEY]
         body = await _read_json(request)
@@ -378,6 +397,9 @@ def create_app(
             if "off_timer" in body or "off_timer_minutes" in body:
                 minutes = int(body.get("off_timer", body.get("off_timer_minutes")))
                 record = await mgr.set_off_timer(minutes, serial=serial)
+            if "on_timer" in body or "on_timer_minutes" in body:
+                minutes = int(body.get("on_timer", body.get("on_timer_minutes")))
+                record = await mgr.set_on_timer(minutes, serial=serial)
             if "laundry_timer" in body or "laundry_timer_hours" in body:
                 hours = int(body.get("laundry_timer", body.get("laundry_timer_hours")))
                 record = await mgr.set_laundry_timer(hours, serial=serial)
@@ -452,6 +474,7 @@ def create_app(
     app.router.add_post("/child-lock", handle_child_lock)
     app.router.add_post("/display", handle_display)
     app.router.add_post("/off-timer", handle_off_timer)
+    app.router.add_post("/on-timer", handle_on_timer)
     app.router.add_post("/laundry-timer", handle_laundry_timer)
     app.router.add_post("/control", handle_control)
     app.router.add_get("/events", handle_events)
@@ -465,6 +488,7 @@ def create_app(
     app.router.add_post("/devices/{serial}/child-lock", handle_child_lock)
     app.router.add_post("/devices/{serial}/display", handle_display)
     app.router.add_post("/devices/{serial}/off-timer", handle_off_timer)
+    app.router.add_post("/devices/{serial}/on-timer", handle_on_timer)
     app.router.add_post("/devices/{serial}/laundry-timer", handle_laundry_timer)
     app.router.add_post("/devices/{serial}/control", handle_control)
 

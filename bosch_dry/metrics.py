@@ -159,6 +159,7 @@ class BoschDryCollector:
         g_lock = GaugeMetricFamily("bosch_dry_child_lock_enabled", "Child lock enabled (1=locked, 0=unlocked)", labels=labels)
         g_display = GaugeMetricFamily("bosch_dry_display_enabled", "Unit display LEDs enabled (1=on, 0=off)", labels=labels)
         g_off_rem = GaugeMetricFamily("bosch_dry_off_timer_remaining_seconds", "Remaining seconds on power-off timer (0=inactive)", labels=labels)
+        g_on_rem = GaugeMetricFamily("bosch_dry_on_timer_remaining_seconds", "Remaining seconds on power-on timer (0=inactive)", labels=labels)
         g_laundry_rem = GaugeMetricFamily("bosch_dry_laundry_timer_remaining_seconds", "Remaining seconds on laundry timer (0=constant/inactive)", labels=labels)
         g_rssi = GaugeMetricFamily("bosch_dry_signal_strength_dbm", "Wi-Fi signal strength (dBm)", labels=labels)
         g_sig_qual = GaugeMetricFamily(
@@ -279,6 +280,8 @@ class BoschDryCollector:
 
             if st["off_timer_minutes"] is not None:
                 g_off_rem.add_metric(lv, _remaining_seconds(st["off_timer_ends_at"], now))
+            if st["on_timer_minutes"] is not None:
+                g_on_rem.add_metric(lv, _remaining_seconds(st["on_timer_ends_at"], now))
             if st["laundry_timer_hours"] is not None:
                 g_laundry_rem.add_metric(lv, _remaining_seconds(st["laundry_timer_ends_at"], now))
 
@@ -313,6 +316,7 @@ class BoschDryCollector:
             g_lock,
             g_display,
             g_off_rem,
+            g_on_rem,
             g_laundry_rem,
             g_rssi,
             g_sig_qual,

@@ -162,6 +162,18 @@ class FakeBoschDryManager:
         self._emit("shadow")
         return self.record
 
+    async def set_on_timer(
+        self, minutes: int, *, serial: str | None = None
+    ) -> DeviceRecord:
+        self.resolve_serial(serial)
+        if not 0 <= minutes <= 1440:
+            raise ValueError("On timer out of range")
+        import time
+        end = int(time.time()) + minutes * 60 if minutes else 0
+        self.record.merge_shadow({"reported": {"onTimestamp": end}})
+        self._emit("shadow")
+        return self.record
+
     async def set_laundry_timer(
         self, hours: int, *, serial: str | None = None
     ) -> DeviceRecord:
@@ -325,6 +337,49 @@ async def test_cli_against_running_daemon(capsys: pytest.CaptureFixture[str]) ->
         assert rc == 0
         out = json.loads(capsys.readouterr().out)
         assert out["off_timer_minutes"] == 90
+
+        # on-timer 30 --json
+        args = parser.parse_args(["on-timer", "30", "--json", "--daemon-url", base])
+        rc = await _run_command(args)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["on_timer_minutes"] == 30
+
+        # Pretty output displays displayCode/errorClass, on-timer, and schedule
+        mgr.record.update_info(
+            {**mgr.record.info, "displayCode": "E04", "errorClass": "fault"}  # type: ignore[arg-type]
+        )
+        mgr.record.merge_schedule(
+            {
+                "reported": {
+                    "on": True,
+                    "idx": 1,
+                    "tz": "Europe/Berlin",
+                    "type": "appliance",
+                    "schedules": '[{"id":1}]',
+                }
+            }
+        )
+        args = parser.parse_args(["--daemon-url", base])
+        rc = await _run_command(args)
+        assert rc == 0
+        pretty = capsys.readouterr().out
+        assert "Error:" in pretty
+        assert "E04" in pretty
+        assert "class fault" in pretty
+        assert "On timer:" in pretty
+        assert "30m remaining" in pretty
+        assert "Schedule:" in pretty
+        assert "on" in pretty
+        assert "#1" in pretty
+        assert "Europe/Berlin" in pretty
+
+        # Verbose output also prints decoded schedule programs
+        args = parser.parse_args(["-v", "--daemon-url", base])
+        rc = await _run_command(args)
+        assert rc == 0
+        verbose_out = capsys.readouterr().out
+        assert '[{"id":1}]' in verbose_out
 
         # off --json
         args = parser.parse_args(["--daemon-url", base, "--json", "off"])

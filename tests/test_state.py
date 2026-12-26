@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import UTC, datetime
+import gzip
+import json
 import stat
 
 import pytest
 
-from bosch_dry.state import DeviceRecord, StateCache, humanize_appliance_type, redact_sensitive
+from bosch_dry.state import (
+    DeviceRecord,
+    StateCache,
+    decode_schedules_blob,
+    humanize_appliance_type,
+    redact_sensitive,
+)
 
 
 def test_humanize_appliance_type() -> None:
@@ -234,3 +243,37 @@ def test_retained_replay_does_not_bump_timestamps_or_clear_sensor_staleness() ->
     assert rec.update_sensor(fresh_sensor, now=t3) is True
     assert rec.last_sensor_at == t3
     assert rec.sensor_stale is False
+
+
+def test_schedule_shadow_merge_and_gzip_base64_decode() -> None:
+    programs = [{"id": 1, "days": {"Mon": [{"t": 480, "powerEnabled": True, "opMode": "auto"}]}}]
+    encoded = base64.b64encode(gzip.compress(json.dumps(programs).encode("utf-8"))).decode("ascii")
+
+    assert decode_schedules_blob(encoded) == programs
+    assert decode_schedules_blob(json.dumps(programs)) == programs
+    assert decode_schedules_blob("not-valid-b64!!!") is None
+
+    rec = DeviceRecord(serial="86DM-580-001")
+    assert rec.to_dict()["schedule"] is None
+
+    payload = {
+        "reported": {
+            "on": True,
+            "idx": 1,
+            "tz": "Europe/Berlin",
+            "type": "appliance",
+            "schedules": encoded,
+        }
+    }
+    assert rec.merge_schedule(payload) is True
+    assert rec.merge_schedule(payload) is False
+
+    sched = rec.to_dict()["schedule"]
+    assert sched is not None
+    assert sched["enabled"] is True
+    assert sched["active_index"] == 1
+    assert sched["timezone"] == "Europe/Berlin"
+    assert sched["type"] == "appliance"
+    assert sched["count"] == 1
+    assert sched["programs"] == programs
+    assert rec.to_raw_dict()["schedule"]["reported"]["on"] is True
